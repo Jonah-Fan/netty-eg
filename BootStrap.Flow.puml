@@ -1,0 +1,167 @@
+@startuml netty-client-flow
+!theme plain
+skinparam style strictuml
+skinparam BoxPadding 10
+skinparam sequenceMessageAlign direction
+skinparam responseMessageBelowArrow true
+skinparam maxMessageSize 350
+
+title Netty Client Lifecycle: Bootstrap creation to shutdown (4.2.15.Final)
+
+actor "User Code" as U
+box "Bootstrap" #E8F4F8
+    participant "Bootstrap" as B
+    participant "AbstractBootstrap" as AB
+end box
+box "EventLoopGroup" #F0F8E8
+    participant "MultiThreadIo-\nEventLoopGroup" as BG
+    participant "SingleThreadIo-\nEventLoop\n(worker thread)" as EL
+end box
+box "IO layer" #FFF4E8
+    participant "NioIoHandler" as NH
+    participant "JDK Selector" as JDK
+end box
+box "Channel (client)" #F8E8F4
+    participant "NioSocketChannel" as SC
+    participant "AbstractChannel.\nAbstractUnsafe" as AU
+    participant "AbstractNioUnsafe\n(= NioIoHandle)" as NAU
+    participant "AbstractNioChannel" as AN
+    participant "ChannelPipeline" as PL
+end box
+
+== Phase 0-1: Bootstrap & EventLoopGroup construction ==
+
+U -> B: new Bootstrap()
+U -> BG: new MultiThreadIoEventLoopGroup(\n  NioIoHandler.newFactory())
+loop nThreads times (default CPU*2)
+    BG -> EL: new SingleThreadIoEventLoop(this, executor, ioHandlerFactory)
+    EL -> NH: ioHandlerFactory.newHandler(this)\n= new NioIoHandler(executor, provider, strategy)
+    NH -> JDK: provider.openSelector()
+    NH -> NH: openSelector()\nreflectively replace selectedKeys\nwith SelectedSelectionKeySet
+end
+
+== Phase 2-3: configure & create channel ==
+
+U -> B: .group(group).channel(NioSocketChannel.class).handler(...)
+U -> B: connect(remoteAddress)
+B -> AB: validate()
+B -> B: doResolveAndConnect(remoteAddress, localAddress)
+B -> AB: initAndRegister()
+AB -> SC: channelFactory.newChannel()\n(reflective new NioSocketChannel)
+SC -> SC: newChannel() -> JDK SocketChannel\nconfigureBlocking(false)
+SC -> AN: super(parent, socket)\nAbstractNioByteChannel -> AbstractNioChannel\nstore ch, readInterestOp=OP_READ
+B -> B: init(channel)
+B -> PL: addLast(config.handler())\n(user handler / ChannelInitializer)
+AB -> BG: group().register(channel)
+BG -> EL: chooser.next().register(channel)
+
+== Phase 4: register to EventLoop & Selector ==
+
+EL -> AU: unsafe().register(this, promise)
+AU -> AU: assign eventLoop field\nif inEventLoop: register0\nelse: execute(register0)
+AU -> AU: register0(promise)
+AU -> AN: doRegister(registerPromise)
+AN -> EL: ((IoEventLoop) eventLoop)\n  .register((AbstractNioUnsafe) unsafe())
+EL -> EL: registerForIo0(handle, promise)
+EL -> NH: ioHandler.register(handle)
+NH -> NH: new DefaultNioRegistration(\n  executor, handle, NONE, unwrappedSelector)
+NH -> JDK: javaChannel().register(selector, 0, registration)\n**JDK SelectionKey created**
+NH --> EL: IoRegistration
+EL --> AN: Future<IoRegistration> success
+AN -> AN: registration = ...\nregisterPromise.setSuccess()
+AU -> PL: invokeHandlerAddedIfNeeded()\n-> ChannelInitializer.initChannel\n-> addLast(user handlers)
+AU -> PL: fireChannelRegistered()
+note over AU, PL
+  isActive() == false (not connected yet)
+  channelActive NOT fired here
+end note
+
+== Phase 5: connect + channelActive ==
+
+B -> EL: doConnect -> execute(() -> channel.connect(remoteAddress, promise))
+EL -> AU: unsafe().connect(remoteAddress, localAddress, promise)
+AU -> AU: wasActive = isActive() (false)
+AU -> SC: doConnect(remoteAddress, localAddress)\nSocketUtils.connect(javaChannel(), remote)\nif !connected: addAndSubmit(NioIoOps.CONNECT)
+alt connected immediately
+    AU -> AU: fulfillConnectPromise(promise, wasActive)\nisActive()=true -> fireChannelActive()
+    PL -> AU: head.channelActive -> beginRead()
+    AU -> AN: doBeginRead()
+    AN -> NH: registration.submit(OP_READ)\naddAndSubmit(readOps)
+    NH -> JDK: key.interestOps(OP_READ)
+else non-blocking connect in progress
+    AU -> NH: addAndSubmit(NioIoOps.CONNECT)\nkey.interestOps |= OP_CONNECT
+    note over EL, JDK
+      EL main loop: SingleThreadIoEventLoop.run()
+      -> NioIoHandler.run -> select
+      -> processSelectedKey for OP_CONNECT
+    end note
+    NH -> NAU: AbstractNioUnsafe.handle\n(readyOps & CONNECT) -> finishConnect()
+    NAU -> SC: doFinishConnect()\njavaChannel().finishConnect()
+    NAU -> NAU: fulfillConnectPromise(promise, wasActive)\nisActive()=true -> fireChannelActive()
+    NAU -> NH: removeAndSubmit(NioIoOps.CONNECT)\nkey.interestOps &= ~OP_CONNECT
+    PL -> NAU: head.channelActive -> beginRead()
+    NAU -> AN: doBeginRead()
+    AN -> NH: registration.submit(OP_READ)\naddAndSubmit(readOps)
+    NH -> JDK: key.interestOps(OP_READ)
+end
+
+== Phase 6: business read on client channel ==
+
+note over EL, JDK
+  EL main loop: SingleThreadIoEventLoop.run()
+  do { runIo(); runAllTasks(); }
+  while (!confirmShutdown() && !canSuspend())
+end note
+
+loop until shutdown
+    EL -> NH: runIo() -> ioHandler.run(context)
+    NH -> JDK: selectStrategy.calculateStrategy\nselectNow() / select(timeout)
+    JDK --> NH: readyKeys
+    NH -> NH: processSelectedKeysOptimized()
+    NH -> NH: processSelectedKey(k)\nattachment = DefaultNioRegistration
+    NH -> NAU: registration.handle(readyOps)\n-> AbstractNioUnsafe.handle
+    alt readyOps & READ
+        NAU -> NAU: NioByteUnsafe.read()
+        loop read batch
+            NAU -> SC: doReadBytes(byteBuf)\njavaChannel().read(byteBuf)
+            NAU -> PL: fireChannelRead(byteBuf)
+            PL -> U: business handler.channelRead(msg)
+        end
+        NAU -> PL: fireChannelReadComplete()
+    end
+end
+
+== Phase 7: business write on client channel ==
+
+U -> PL: ctx.writeAndFlush(msg)
+PL -> SC: AbstractNioByteChannel.doWrite(outboundBuffer)\njavaChannel().write(...)
+alt write buffer full
+    SC -> NH: setOpWrite() -> addAndSubmit(WRITE)\nkey.interestOps |= OP_WRITE
+    note over NH, JDK
+      next select hits OP_WRITE -> forceFlush -> doWrite
+    end note
+end
+
+== Phase 8: close channel ==
+
+U -> SC: channel.close() (or ctx.close())
+SC -> AU: unsafe.close(promise)
+AU -> AU: closeInitiated = true\noutboundBuffer = null
+AU -> SC: doClose0 -> doClose()\njavaChannel().close()
+AU -> AU: closeFuture.setClosed()
+AU -> PL: fireChannelInactiveAndDeregister
+AU -> AN: doDeregister()
+AN -> NH: registration.cancel()\nkey.cancel()
+AU -> PL: fireChannelUnregistered()
+
+== Phase 9: shutdown EventLoopGroup ==
+
+U -> BG: shutdownGracefully()
+BG -> EL: shutdown0(ST_SHUTTING_DOWN)\nwakeup(selector)
+EL -> EL: confirmShutdown() == true
+EL -> NH: cleanup() -> ioHandler.destroy()
+NH -> JDK: selector.close()
+EL --> BG: terminationFuture.setSuccess
+BG --> U: terminationFuture done
+
+@enduml
